@@ -1,0 +1,235 @@
+\section{Closing the loop with odometry}
+\label{sec:l15-implementation}
+The position controller combines two callbacks. An odometry callback receives
+measurements whenever a message arrives and stores the latest pose. A timer
+callback reads that stored pose, computes a command, and publishes it.
+Their rates need not be equal: the timer does not request a new odometry
+measurement each time it runs.
+
+Attributes such as \texttt{self.x} belong to the node instance and persist
+between callbacks. In contrast, a local variable such as \texttt{qx} is needed
+only while converting one incoming message. This distinction provides a
+simple way to pass information from a subscriber to a controller without
+combining all processing into one callback.
+
+The data flow is
+\[
+\text{robot/driver}\xrightarrow{\texttt{/odom}}
+\text{controller}\xrightarrow{\texttt{/cmd\_vel}}\text{robot/driver}.
+\]
+The command \texttt{rqt\_graph} displays nodes and their topic connections.
+Use it together with \texttt{ros2 topic info /odom} and
+\texttt{ros2 topic echo /odom}: a graph connection shows the architecture,
+while inspecting received messages checks that useful data are arriving.
+
+\subsection{From a quaternion to planar heading}
+For a unit quaternion stored in the order $(q_x,q_y,q_z,q_w)$, the yaw
+associated with the usual roll--pitch--yaw convention is
+\begin{equation}
+ \theta=\operatorname{atan2}\!\left(
+ 2(q_wq_z+q_xq_y),\ 1-2(q_y^2+q_z^2)\right).
+ \label{eq:l15-yaw}
+\end{equation}
+This is the yaw conversion given in the rotation reference appendix.
+For pure planar rotation, $q_x=q_y=0$,
+$q_z=\sin(\theta/2)$, and $q_w=\cos(\theta/2)$.
+Consequently, \texttt{orientation.z} is not the heading angle.
+
+Check the conversion with known orientations: a robot facing the positive
+fixed-frame $x$ direction should have yaw near zero; facing positive $y$
+should give approximately $\pi/2$. The jump from $+\pi$ to $-\pi$ is an
+angle representation change, not a physical jump. Since this position
+controller uses sine and cosine of heading, that wrap does not create a
+discontinuity in its commands.
+
+\subsection{Node initialization and callback organization}
+Initialize parameters and stored state, create the publisher and subscriber,
+then create the timer. This order makes dependencies easy to see. In the
+simple program below, the node is constructed before \texttt{rclpy.spin}
+starts processing callbacks; merely creating a timer does not run its
+callback in the middle of this constructor. More elaborate programs with
+concurrent executors require additional care with shared state.
+
+Initializing $x,y,\theta$ to zero does not mean that a measurement of the
+zero pose has arrived. A separate \texttt{have\_pose} flag prevents the
+controller from acting on these initial placeholders.
+
+\section{Limiting the velocity commands}
+\label{sec:l15-limits}
+Large position errors can produce commands far beyond the robot's useful
+operating range. For example, using the axle-center error at the zero pose,
+with target $(2,2)\,\mathrm m$, unit gains, and $b=0.1\,\mathrm m$, gives
+$u_1=u_2=2\,\mathrm{m/s}$, hence
+\[
+ v_{\rm raw}=2\,\mathrm{m/s},\qquad
+ \omega_{\rm raw}=20\,\mathrm{rad/s}.
+\]
+The factor $1/b$ makes the angular command particularly large.
+The corresponding calculation with $B$ gives $v_{\rm raw}=1.9\,\mathrm{m/s}$
+and the same angular command.
+
+Apply symmetric limits after computing the inverse input map:
+\begin{equation}
+ v=\max(-v_{\max},\min(v_{\max},v_{\rm raw})),\qquad
+ \omega=\max(-\omega_{\max},\min(\omega_{\max},\omega_{\rm raw})).
+ \label{eq:l15-clipping}
+\end{equation}
+Here $v_{\max}=0.5\,\mathrm{m/s}$ and
+$\omega_{\max}=0.5\,\mathrm{rad/s}$ are example software limits, not
+universal robot specifications. Negative linear commands are retained,
+so the controller can drive backward as well as forward.
+
+Saturation changes the commands assumed in the feedback-linearization
+derivation. In particular, independent clipping of $v$ and $\omega$ can
+change the direction of the resulting velocity of $B$, not only its
+magnitude. The ideal exponential error equation therefore cannot be used
+unchanged while limits are active. Gains, offset, and update period should
+be evaluated together rather than increasing gains whenever motion looks slow.
+
+\clearpage
+\section{A position-controller implementation}
+The following implementation organizes the control calculation into the
+two callbacks described above. It supports both choices of controlled point:
+\texttt{control\_axle=False} selects the derived controller for $B$;
+\texttt{True} selects the axle-center variant discussed next.
+The target is initially $(0,0)$ in the odometry pose frame.
+
+\begin{minipage}{\linewidth}
+\begin{lstlisting}[style=robotcode,language=Python]
+import math
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
+
+
+class RobotController(Node):
+    def __init__(self):
+        super().__init__('robot_controller')
+        self.b = 0.1
+        self.kx = self.ky = 1.0
+        self.v_max = self.w_max = 0.5
+        self.control_axle = False
+        self.xd = self.yd = 0.0
+        self.x = self.y = self.theta = 0.0
+        self.have_pose = False
+        self.publisher_ = self.create_publisher(
+            Twist, 'cmd_vel', 10)
+        self.odom_subscriber = self.create_subscription(
+            Odometry, 'odom', self.odom_callback,
+            qos_profile_sensor_data)
+        self.timer = self.create_timer(0.1, self.control_callback)
+
+    def odom_callback(self, msg):
+        self.x = msg.pose.pose.position.x
+        self.y = msg.pose.pose.position.y
+        q = msg.pose.pose.orientation
+        self.theta = math.atan2(
+            2.0 * (q.w*q.z + q.x*q.y),
+            1.0 - 2.0 * (q.y*q.y + q.z*q.z))
+        self.have_pose = True
+\end{lstlisting}
+\end{minipage}
+
+The subscriber uses the sensor-data QoS profile, which requests best-effort
+delivery and a short history. Publisher and subscriber QoS must be compatible;
+queue depth alone does not guarantee real-time execution. The command publisher
+uses a positive history depth. These choices avoid interpreting a depth of
+zero as an instruction to execute immediately.
+
+\begin{minipage}{\linewidth}
+Continue the same class with the timer callback:
+\begin{lstlisting}[style=robotcode,language=Python]
+    def control_callback(self):
+        if not self.have_pose:
+            return
+
+        c = math.cos(self.theta)
+        s = math.sin(self.theta)
+        if self.control_axle:
+            px, py = self.x, self.y
+        else:
+            px = self.x + self.b*c
+            py = self.y + self.b*s
+
+        ex, ey = self.xd - px, self.yd - py
+        u1, u2 = self.kx*ex, self.ky*ey
+        v = c*u1 + s*u2
+        w = (-s*u1 + c*u2) / self.b
+
+        msg = Twist()
+        msg.linear.x = max(-self.v_max, min(self.v_max, v))
+        msg.angular.z = max(-self.w_max, min(self.w_max, w))
+        self.publisher_.publish(msg)
+\end{lstlisting}
+\end{minipage}
+
+Use the \texttt{main} function from the command-test module to initialize,
+spin, and destroy this node. For a module named
+\texttt{class\_feedback\_linearization\_02.py}, an example console entry is
+\begin{lstlisting}[style=robotcode,language=Python]
+'position_controller = my_package.class_feedback_linearization_02:main',
+\end{lstlisting}
+Only one velocity-command source should be active during a test. Start with
+a nearby target in free space, inspect the pose and commands, and then test
+other headings and targets. A successful package build is not evidence that
+the callback calculations or runtime interfaces are correct.
+
+This compact implementation assumes valid unit-quaternion odometry and uses
+the most recently received pose. The first-message flag does not detect a
+stream that later stops: a deployed controller also needs a policy for stale
+feedback and command timeouts. Stopping the node should be accompanied by a
+zero command as described in Section~\ref{sec:l15-topics}.
+
+\section{Using the axle-center error instead}
+\label{sec:l15-center-control}
+The alternative used by \texttt{control\_axle=True} keeps the inverse input
+map but changes the error to
+\[
+ e_x=x_d-x,\qquad e_y=y_d-y.
+\]
+This is a different position controller. It can bring the axle center toward
+the target, avoiding the final geometric offset associated with controlling
+$B$, but it does not make $\dot{x}=u_1$ and $\dot{y}=u_2$.
+
+For equal gains $k_x=k_y=k$, define the longitudinal and lateral components
+of the center-position error:
+\[
+ e_{\parallel}=e_x\cos\theta+e_y\sin\theta,\qquad
+ e_{\perp}=-e_x\sin\theta+e_y\cos\theta.
+\]
+The commands before saturation become
+\begin{equation}
+ v=k e_{\parallel},\qquad \omega=\frac{k}{b}e_{\perp}.
+\end{equation}
+Thus the longitudinal error controls forward or backward motion, while the
+lateral error controls turning. A target exactly to the side initially
+produces a turn without forward motion. This interpretation explains the
+behavior without borrowing the exponential-error proof for $B$.
+Neither version independently sets the final heading.
+
+\section{Interpreting a control experiment}
+A small feedback error means that the selected point is close to the target
+according to the supplied pose estimate. It does not prove that the physical
+robot is at the corresponding world position. Distinguish three effects:
+\begin{itemize}
+\item \textbf{Control-point offset:} if $B$ is controlled, the axle remains
+approximately $b$ from the target even with perfect localization.
+\item \textbf{Pose-estimation error:} wheel odometry can drift through
+integration errors and slip. The controller cannot correct an error that its
+feedback does not reveal.
+\item \textbf{Command and motion constraints:} excessive commands, limited
+actuation, delayed updates, and collisions invalidate ideal predictions.
+\end{itemize}
+Compare the odometry pose with the simulator's displayed pose only after
+checking that their reference frames agree. Moving a simulated robot by
+dragging it need not produce the wheel motion that an encoder-based odometry
+estimate expects. Likewise, contact with an obstacle can cause wheel motion
+without the expected displacement.
+
+This controller contains no obstacle avoidance: it computes motion toward a
+target without checking whether the route is clear. Mapping and planning
+provide the environmental information needed to select suitable routes and
+intermediate targets. They complement position control rather than replacing
+the need for pose feedback.

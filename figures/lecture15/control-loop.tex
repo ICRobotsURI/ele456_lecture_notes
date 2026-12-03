@@ -1,0 +1,17 @@
+\begin{tikzpicture}[>=Stealth,
+ block/.style={draw,rounded corners,align=center,minimum height=1cm},
+ every node/.style={font=\small}]
+\node[circle,draw,minimum size=.6cm] (sum) at (1,0) {$\Sigma$};
+\node[block] (gain) at (3.3,0) {$K=\mathrm{diag}(k_x,k_y)$};
+\node[block] (inv) at (6.8,0) {$T(\theta)^{-1}$};
+\node[block] (robot) at (10.3,0) {Robot and\\pose estimate};
+\node[block] (offset) at (5.5,-2.1) {$p_B=(x+b\cos\theta,\ y+b\sin\theta)$};
+\draw[->] (-.4,0) node[left] {$p_d$} -- node[above] {$+$} (sum);
+\draw[->] (sum) -- node[above] {$e$} (gain);
+\draw[->] (gain) -- node[above] {$u_1,u_2$} (inv);
+\draw[->] (inv) -- node[above] {$v,\omega$} (robot);
+\draw[->] (robot.south) |- node[pos=.25,right] {$x,y,\theta$} (offset.east);
+\draw[->] (offset.west) -| node[pos=.3,above] {$p_B$} (sum.south);
+\node at (.75,-.55) {$-$};
+\draw[->] (10.3,.5) -- (10.3,1.2) -- node[above] {$\theta$} (6.8,1.2) -- (inv.north);
+\end{tikzpicture}

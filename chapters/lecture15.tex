@@ -1,0 +1,505 @@
+\chapter{Mobile robot position control}
+\label{ch:position-control}
+Sending a velocity command makes a robot move, but does not specify where
+it should stop. Position control closes this gap: it uses a desired position
+and a measured or estimated pose to compute velocity commands repeatedly.
+This chapter develops a controller for a point attached to a unicycle,
+then implements it in ROS 2 using odometry feedback and velocity commands.
+
+\section{Measurements and commands in ROS 2}
+\label{sec:l15-topics}
+The simulated mobile robot exposes three particularly useful interfaces:
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+Topic & Message type & Role\\
+\midrule
+\texttt{/scan} & \texttt{sensor\_msgs/msg/LaserScan} & Range measurements\\
+\texttt{/odom} & \texttt{nav\_msgs/msg/Odometry} & Pose and velocity estimate\\
+\texttt{/cmd\_vel} & \texttt{geometry\_msgs/msg/Twist} & Velocity commands\\
+\bottomrule
+\end{tabular}
+\end{center}
+These names and types describe the interface used here. Inspect a new
+robot's interface rather than assuming every driver uses the same names
+or command type. In a terminal with the appropriate ROS environment:
+\begin{lstlisting}[style=robotcode]
+ros2 topic list -t
+ros2 topic echo /scan
+ros2 topic echo /odom
+ros2 topic info /cmd_vel
+ros2 interface show geometry_msgs/msg/Twist
+\end{lstlisting}
+Run the echo commands separately; each continues displaying messages until
+interrupted. The interface command describes a message's fields without
+requiring a particular message to be arriving.
+
+\subsection{Interpreting a laser scan}
+A scan contains a range array together with its angular and range limits.
+For the zero-based index $i$, the bearing is
+\begin{equation}
+ \alpha_i=\texttt{angle\_min}+i\,\texttt{angle\_increment},
+ \qquad i=0,\ldots,N-1,
+ \label{eq:l15-scan}
+\end{equation}
+where $N$ is the length of \texttt{ranges}. Angles are in radians and ranges
+in meters. The bearing is measured in the scan frame identified in the
+message header, from its positive $x$ axis about its positive $z$ axis.
+
+For a nominal full-circle scan with one-degree angular resolution, check
+the actual array length and endpoint convention: including both $-\pi$
+and $+\pi$ gives 361 samples, while 360 distinct evenly spaced directions
+do not repeat that endpoint. The array length is available directly in
+code even if the terminal abbreviates its display.
+
+In the example simulation, \texttt{range\_max} is $5\,\mathrm m$ and
+\texttt{range\_min} is $0.12\,\mathrm m$. A positive infinity represents
+no finite return within the simulated range, not an obstacle at infinity
+or a measured obstacle exactly at $5\,\mathrm m$. Measurement processing
+must handle invalid or nonfinite values explicitly. The treatment of
+missing returns depends on the driver and on the application.
+
+\subsection{Interpreting odometry}
+An odometry message combines pose and velocity estimates. The nested field
+\texttt{pose.pose.position} stores position. Quaternion orientation is
+stored in \texttt{pose.pose.orientation}.
+For planar motion, the controller ultimately needs $x$, $y$, and heading
+$\theta$, so the quaternion must be interpreted consistently to obtain yaw.
+
+The pose is expressed in the parent frame named by \texttt{header.frame\_id}.
+The twist is expressed in the frame named by \texttt{child\_frame\_id}.
+An odometry frame can serve as the fixed frame for this controller, but it
+need not be an externally referenced global map frame. The desired position
+and the pose used in the error calculation must be in the same frame.
+
+The pose covariance is a $6\times6$ matrix stored as 36 numbers, with
+coordinates ordered as three translations and three fixed-axis rotational
+perturbations. The quaternion's four stored components do not make this a
+$7\times7$ covariance. Diagonal entries are variances; off-diagonal entries
+describe correlations and may be negative. Small reported variances indicate
+small uncertainty under the estimator's model, but an all-zero covariance
+alone does not prove that the pose is exact. Its meaning depends on what
+the producer actually models and reports.
+
+\subsection{Velocity commands and the robot frame}
+A \texttt{Twist} message contains two three-component vectors:
+\texttt{linear} and \texttt{angular}. For the planar robot, the command
+interface interprets
+\begin{equation}
+ \texttt{linear.x}=v,\qquad \texttt{angular.z}=\omega,
+ \label{eq:l15-twist}
+\end{equation}
+with $v$ in meters per second and $\omega$ in radians per second. The robot
+frame has $x_R$ forward, $y_R$ left, and $z_R$ upward. Positive $\omega$
+turns counterclockwise as viewed from above.
+
+Here these are body-frame commands: $v$ is forward speed, not world-frame
+$\dot{x}$. The remaining components are left zero. Sending a lateral
+component does not give a differential-drive robot an ability to translate
+sideways. The message type itself does not contain a frame identifier;
+its interpretation is part of the driver's interface contract.
+
+For a simple command test in the simulator, publish a constant twist:
+\begin{lstlisting}[style=robotcode]
+ros2 topic pub --rate 10 /cmd_vel geometry_msgs/msg/Twist \
+  "{linear: {x: 0.05}, angular: {z: 0.15}}"
+\end{lstlisting}
+The backslash continues the command on the next line in a Linux shell.
+Constant nonzero $v$ and $\omega$ produce a circle in the ideal model, with
+radius $|v/\omega|$. These values give a radius of approximately
+$0.333\,\mathrm m$. Changing $\omega$ to $0.2\,\mathrm{rad/s}$ at the same
+speed gives $0.25\,\mathrm m$.
+
+After interrupting the publisher, a zero command can be sent explicitly:
+\begin{lstlisting}[style=robotcode]
+ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist \
+  "{linear: {x: 0.0}, angular: {z: 0.0}}"
+\end{lstlisting}
+Stopping a publishing process is not itself a zero-velocity command.
+Whether the robot stops automatically depends on the driver's command
+timeout. Use one active command source for this test so that another
+publisher does not immediately overwrite the command.
+
+\section{Choosing the point to control}
+\label{sec:l15-point}
+Recall the unicycle model from Chapter~\ref{ch:odometry}:
+\begin{equation}
+ \dot{x}=v\cos\theta,\qquad
+ \dot{y}=v\sin\theta,\qquad
+ \dot{\theta}=\omega.
+ \label{eq:l15-unicycle}
+\end{equation}
+Here $(x,y)$ is the position of the midpoint of the drive-wheel axle,
+called $A$ in this chapter (the point called $P$ in Chapter~\ref{ch:odometry}).
+The heading $\theta$ is the robot's yaw relative to the fixed frame.
+The inputs $v$ and $\omega$ are assumed to be tracked by the lower-level
+drive system; the high-level controller does not command each wheel directly.
+
+The midpoint cannot have an arbitrary instantaneous planar velocity.
+Its velocity must lie along the current heading, and $\omega$ changes that
+heading rather than creating an instantaneous sideways velocity at $A$.
+This prevents direct inversion from arbitrary $(\dot{x},\dot{y})$ to
+$(v,\omega)$. It does not mean that position control of $A$ is impossible.
+
+Instead, choose a point $B$ at a fixed distance $b>0$ ahead of $A$ along
+the robot's forward axis. Its coordinates are
+\begin{equation}
+ x_B=x+b\cos\theta,\qquad y_B=y+b\sin\theta.
+ \label{eq:l15-offset}
+\end{equation}
+The parameter $b$ is a chosen control-point offset, not the wheel separation.
+Point $B$ can be a virtual point: a sensor need not be physically mounted
+there. Figure~\ref{fig:l15-offset} shows the geometry.
+
+\begin{figure}[htbp]
+\centering\input{figures/lecture15/offset-point}
+\caption{The axle midpoint $A$ and the controlled point $B$. Their
+positions differ by $b\cos\theta$ horizontally and $b\sin\theta$ vertically.
+The target $p_d$ is assigned to $B$. World axes are black, robot axes red,
+and the offset geometry is purple.}
+\label{fig:l15-offset}
+\end{figure}
+
+\section{Feedback linearization}
+\label{sec:l15-linearization}
+Differentiate Equation~\eqref{eq:l15-offset}, remembering that $b$ is
+constant and $\theta$ varies with time:
+\begin{align}
+ \dot{x}_B&=\dot{x}-b\dot{\theta}\sin\theta
+            =v\cos\theta-b\omega\sin\theta,\\
+ \dot{y}_B&=\dot{y}+b\dot{\theta}\cos\theta
+            =v\sin\theta+b\omega\cos\theta.
+\end{align}
+Collecting the inputs gives
+\begin{equation}
+ \begin{bmatrix}\dot{x}_B\\\dot{y}_B\end{bmatrix}
+ =T(\theta)\begin{bmatrix}v\\\omega\end{bmatrix},\qquad
+ T(\theta)=\begin{bmatrix}
+ \cos\theta&-b\sin\theta\\
+ \sin\theta& b\cos\theta
+ \end{bmatrix}.
+ \label{eq:l15-decoupling}
+\end{equation}
+This $2\times2$ matrix maps velocity inputs to the velocity of $B$.
+It is not a homogeneous transformation matrix.
+
+Its determinant is
+\begin{equation}
+ \det T=b\cos^2\theta+b\sin^2\theta=b.
+\end{equation}
+Thus it is invertible for every heading whenever $b\ne0$, with
+\begin{equation}
+ T(\theta)^{-1}=\begin{bmatrix}
+ \cos\theta&\sin\theta\\
+ -\sin\theta/b&\cos\theta/b
+ \end{bmatrix}.
+ \label{eq:l15-inverse}
+\end{equation}
+The algebra also permits a negative offset, corresponding to a point behind
+the axle. We use a forward point here. At $b=0$, the rotational contribution
+to the point's translational velocity vanishes, making this inversion singular.
+
+Introduce two virtual inputs, $u_1$ and $u_2$, and command
+\begin{equation}
+ \begin{bmatrix}v\\\omega\end{bmatrix}
+ =T(\theta)^{-1}\begin{bmatrix}u_1\\u_2\end{bmatrix}.
+ \label{eq:l15-command}
+\end{equation}
+Substituting this command into Equation~\eqref{eq:l15-decoupling} yields
+\begin{equation}
+ \dot{x}_B=u_1,\qquad \dot{y}_B=u_2.
+ \label{eq:l15-integrators}
+\end{equation}
+The position output now behaves as two independent integrators. This is
+\emph{input--output feedback linearization}: the state-dependent input
+transformation cancels the coupling in the selected output equations.
+The calculation is exact for the ideal kinematic model. Choosing $B$
+changes the controlled output; it does not approximate the trigonometric
+terms or turn the entire pose dynamics into a linear system.
+
+\section{A proportional position controller}
+\label{sec:l15-proportional}
+Let $p_d=(x_d,y_d)$ be a fixed target for $B$, expressed in the same frame
+as $(x_B,y_B)$. Define
+\begin{equation}
+ e_x=x_d-x_B,\qquad e_y=y_d-y_B.
+ \label{eq:l15-error}
+\end{equation}
+If $B$ is to the left of its desired $x$ coordinate, $e_x$ is positive,
+so the desired $x$ velocity should be positive. If it is farther away,
+a larger velocity is reasonable; if it has passed the target, the sign
+should reverse. The proportional law
+\begin{equation}
+ u_1=k_x e_x,\qquad u_2=k_y e_y,\qquad k_x,k_y>0,
+ \label{eq:l15-p}
+\end{equation}
+has exactly this behavior. The gains have units $\mathrm{s}^{-1}$ when
+the error is in meters and the virtual inputs are in meters per second.
+
+\begin{figure}[htbp]
+\centering\input{figures/lecture15/proportional-error}
+\caption{Proportional feedback along one coordinate. A point farther
+below $x_d$ receives a larger positive velocity; a point above $x_d$
+receives a negative velocity. The command becomes zero at the target.}
+\label{fig:l15-error}
+\end{figure}
+
+\subsection{Why the error converges}
+For a fixed target, $\dot{x}_d=\dot{y}_d=0$. Using
+Equation~\eqref{eq:l15-integrators},
+\begin{equation}
+ \dot{e}_x=-k_x e_x,\qquad \dot{e}_y=-k_y e_y.
+\end{equation}
+The solutions are
+\begin{equation}
+ e_x(t)=e_x(0)e^{-k_xt},\qquad
+ e_y(t)=e_y(0)e^{-k_yt}.
+ \label{eq:l15-convergence}
+\end{equation}
+Both errors therefore approach zero exponentially in the ideal continuous-time
+model. Larger positive gains give faster decay in this model. Zero gain
+leaves the corresponding error unchanged; a negative gain drives it away
+from zero. With equal gains, the ideal point $B$ approaches its fixed target
+along a straight line. This need not be the path of the axle midpoint $A$.
+
+\subsection{What reaches the target?}
+It is $B$ that converges to $p_d$. Since
+\[
+ \begin{bmatrix}x\\y\end{bmatrix}
+ =\begin{bmatrix}x_B\\y_B\end{bmatrix}
+ -b\begin{bmatrix}\cos\theta\\\sin\theta\end{bmatrix},
+\]
+the axle midpoint remains a distance $|b|$ from the target when $B$ is
+exactly on it. The controller does not independently prescribe a final
+heading. At zero output error, $u_1=u_2=0$ and hence $v=\omega=0$;
+many different headings are compatible with the same target position of $B$.
+
+Making $b$ small reduces this geometric offset, but
+Equation~\eqref{eq:l15-inverse} divides the transverse virtual velocity by
+$b$. A small offset can therefore require large angular commands. For
+example, at $\theta=0$, $v=u_1$ and $\omega=u_2/b$. The choice of $b$
+balances the location of the controlled point against the required turning rate.
+
+\section{The complete control calculation}
+\label{sec:l15-algorithm}
+At each update, use the current pose and the same fixed target:
+\begin{enumerate}
+\item Obtain $x$, $y$, and $\theta$ in a common fixed frame.
+\item Compute $x_B=x+b\cos\theta$ and $y_B=y+b\sin\theta$.
+\item Compute $e_x=x_d-x_B$ and $e_y=y_d-y_B$.
+\item Set $u_1=k_xe_x$ and $u_2=k_ye_y$.
+\item Compute
+\begin{equation}
+ v=\cos\theta\,u_1+\sin\theta\,u_2,\qquad
+ \omega=\frac{-\sin\theta\,u_1+\cos\theta\,u_2}{b}.
+ \label{eq:l15-scalar-command}
+\end{equation}
+\item Send $v$ and $\omega$ through the robot's velocity interface.
+\end{enumerate}
+The second step must precede the error calculation. Subtracting the axle
+position $(x,y)$ in place of $(x_B,y_B)$ implements a different law and
+does not give the error dynamics derived above.
+Section~\ref{sec:l15-center-control} examines that alternative explicitly.
+
+\begin{figure}[htbp]
+\centering\input{figures/lecture15/control-loop}
+\caption{The outer position-control loop. Pose feedback provides both
+the controlled point's position and the heading used in the inverse input
+map. The robot receives body-frame commands $(v,\omega)$, while the error
+and virtual velocity are expressed in the fixed frame.}
+\label{fig:l15-loop}
+\end{figure}
+
+\subsection{A numerical example}
+Suppose $x=y=0$, $\theta=0$, $b=0.2\,\mathrm m$, and the desired position
+of $B$ is $(1,0.5)\,\mathrm m$. Choose
+$k_x=k_y=0.5\,\mathrm{s}^{-1}$. Then
+\[
+ (x_B,y_B)=(0.2,0),\quad
+ (e_x,e_y)=(0.8,0.5),\quad
+ (u_1,u_2)=(0.4,0.25)\,\mathrm{m/s}.
+\]
+The corresponding instantaneous commands are
+\[
+ v=0.4\,\mathrm{m/s},\qquad
+ \omega=\frac{0.25}{0.2}=1.25\,\mathrm{rad/s}.
+\]
+Although the axle has no instantaneous lateral velocity at this heading,
+rotation gives $B$ the lateral velocity $b\omega=0.25\,\mathrm{m/s}$.
+These commands must be recomputed as the pose changes; holding them constant
+would produce a circle rather than convergence to the target.
+
+\subsection{From the ideal law to a sampled controller}
+The derivation assumes accurate pose feedback, the ideal unicycle model,
+and continuous application of the computed commands. Software instead reads
+messages and updates commands at discrete times. A $0.1\,\mathrm s$ timer
+requests a nominal update rate of $10\,\mathrm{Hz}$; it does not by itself
+guarantee adequate closed-loop performance.
+
+Finite update rates, delays, velocity limits, and estimation errors limit
+how aggressively the gains can be chosen. Saturating a computed command
+changes the exact output dynamics. A practical implementation must also
+avoid using an uninitialized or stale pose. This controller assumes the
+needed signs of $v$ and $\omega$ are permitted; it does not automatically
+enforce forward-only motion or obstacle avoidance.
+
+The convergence calculation concerns a fixed target. Following a moving
+reference requires accounting for its time variation; repeatedly changing
+the target is not covered by the fixed-target proof alone.
+
+\subsection{Connection with PID control}
+The proportional law is one instance of the feedback ideas introduced for
+motor speed control. A more general scalar expression is
+\[
+ u_1=k_{P,x}e_x+k_{I,x}\int_0^t e_x(\tau)\,d\tau
+                  +k_{D,x}\dot{e}_x,
+\]
+with an analogous expression for $u_2$. The three terms respond to present,
+accumulated, and changing error, respectively; see also
+Equation~\eqref{eq:l08-pid}. Integral and derivative action require their
+own tuning and implementation choices and do not automatically improve
+every system. For the ideal fixed-target integrators above, positive
+proportional gains already establish convergence, so the controller here
+uses only the proportional terms.
+
+\section{Testing the command interface in Python}
+\label{sec:l15-code}
+Before adding pose subscriptions and the feedback calculation, verify that
+a minimal program can command the simulated robot. This isolates interface
+errors from control-law errors: a wrong topic or a wrong velocity component
+can be found before the program becomes more complex.
+
+The following version of \texttt{class\_feedback\_linarization\_02.py}
+publishes $v=0.05\,\mathrm{m/s}$ and $\omega=0.15\,\mathrm{rad/s}$ at
+a nominal $10\,\mathrm{Hz}$. It is an open-loop command test; despite the
+callback's name, it does not yet implement position feedback.
+
+Observe \texttt{/odom} in another terminal to check that the pose changes
+as expected. Circular motion validates the command interface, not the
+position-control law. The next step is to obtain the pose and replace the
+constant commands with the calculation in Section~\ref{sec:l15-algorithm}.
+Testing incrementally separates interface errors from control arithmetic.
+
+\begin{minipage}{\linewidth}
+\begin{lstlisting}[style=robotcode,language=Python]
+import rclpy
+from rclpy.node import Node
+from geometry_msgs.msg import Twist
+
+
+class RobotController(Node):
+    def __init__(self):
+        super().__init__('robot_controller')
+        self.publisher_ = self.create_publisher(
+            Twist, 'cmd_vel', 10)
+        self.timer = self.create_timer(0.1, self.control_callback)
+
+    def control_callback(self):
+        msg = Twist()
+        msg.linear.x = 0.05
+        msg.angular.z = 0.15
+        self.publisher_.publish(msg)
+\end{lstlisting}
+\end{minipage}
+
+The nested fields select individual vector components. Use
+\texttt{msg.linear.x} for forward speed and \texttt{msg.angular.z} for
+the turning rate. Setting \texttt{angular.x} would request rotation about
+the wrong axis and would not command the intended planar turn. All other
+components of the newly constructed message remain zero. The positive
+history depth 10 follows the convention used in Chapter~\ref{ch:ros2}.
+
+\begin{minipage}{\linewidth}
+The remainder of the same module starts the node and processes its timer:
+\begin{lstlisting}[style=robotcode,language=Python]
+def main(args=None):
+    rclpy.init(args=args)
+    controller = RobotController()
+    try:
+        rclpy.spin(controller)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        controller.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
+\end{lstlisting}
+\end{minipage}
+
+Register an executable in the package's existing console-script list,
+using the module's filename exactly. For example, the following entry
+uses a short executable name while retaining that module name:
+\begin{lstlisting}[style=robotcode,language=Python]
+'velocity_test = my_package.class_feedback_linarization_02:main',
+\end{lstlisting}
+Save, build, source, and run with the simulator active. After the test,
+stop this publisher and send the zero command from Section~\ref{sec:l15-topics}.
+\begin{lstlisting}[style=robotcode]
+cd ~/ros2_ws
+colcon build --packages-select my_package
+source install/setup.bash
+ros2 run my_package velocity_test
+\end{lstlisting}
+\input{chapters/lecture15-implementation}
+\clearpage
+\section{Additional exercises}
+\begin{enumerate}
+\item \textbf{Read a scan.} A scan has $N=181$ samples,
+$\alpha_{\min}=-\pi/2$, and $\Delta\alpha=\pi/180$. Find the bearings
+at indices 0, 90, and 180. If \texttt{range\_max} is $5\,\mathrm m$,
+does an infinite return locate an obstacle at $5\,\mathrm m$?
+\item \textbf{Predict the command test.} Compute the radius and the time
+for one complete revolution for $v=0.05\,\mathrm{m/s}$ and
+$\omega=0.15\,\mathrm{rad/s}$. Repeat with $\omega=0.2\,\mathrm{rad/s}$.
+What changes if the sign of $\omega$ is reversed?
+\item \textbf{Check the inverse.} Multiply the matrices in
+Equations~\eqref{eq:l15-decoupling} and \eqref{eq:l15-inverse}.
+Explain geometrically why $b=0$ prevents this input--output inversion.
+\item \textbf{One controller update.} Let $(x,y,\theta)=(0,0,\pi/2)$,
+$b=0.2\,\mathrm m$, $p_d=(1,1)\,\mathrm m$, and
+$k_x=k_y=0.5\,\mathrm{s}^{-1}$. Compute $p_B$, the error, the virtual
+inputs, and $(v,\omega)$. Substitute the commands into the output model
+to check the resulting velocity of $B$.
+\item \textbf{An offset tradeoff.} At $\theta=0$, suppose the requested
+virtual velocity is $(u_1,u_2)=(0,0.1)\,\mathrm{m/s}$. Compute the
+commands for $b=0.5$, $0.1$, and $0.01\,\mathrm m$. Explain why moving
+the controlled point closer to the axle can make implementation harder.
+\item \textbf{Convergence and final pose.} With $k_x=0.5\,\mathrm{s}^{-1}$,
+how long does it take the ideal $x$ error to fall to ten percent of its
+initial magnitude? If $B$ reaches $(2,1)\,\mathrm m$ with
+$\theta=\pi/2$ and $b=0.2\,\mathrm m$, where is $A$? Has a desired
+final heading been enforced?
+\item \textbf{Compare controlled points.} A program computes
+$u_1=k_x(x_d-x)$ and $u_2=k_y(y_d-y)$, then applies
+$T(\theta)^{-1}$. Which controller does this implement? What must change
+to recover the feedback-linearized output dynamics for $B$? Separately, explain
+why publishing the correct angular command in \texttt{angular.x} instead
+of \texttt{angular.z} does not produce the intended planar motion.
+\item \textbf{Read orientation correctly.} Compute yaw for the unit quaternion
+\[
+(q_x,q_y,q_z,q_w)=(0,0,\sin(\pi/4),\cos(\pi/4)).
+\]
+Compare it with the value obtained by incorrectly taking $q_z$ as yaw.
+\item \textbf{Command limits.} Use the center-error variant at
+$(x,y,\theta)=(0,0,0)$, with $p_d=(2,2)\,\mathrm m$,
+$k_x=k_y=1\,\mathrm{s}^{-1}$, and $b=0.1\,\mathrm m$.
+Compute the raw commands, then apply the limits
+$|v|\le0.5\,\mathrm{m/s}$ and $|\omega|\le0.5\,\mathrm{rad/s}$.
+Why does the limited command no longer produce the requested velocity of $B$?
+\item \textbf{Feedback versus physical position.} A controller reports
+zero position error, but the simulated robot is visibly displaced from the
+target. Describe checks that distinguish a control-point offset, an odometry
+error, and a target expressed in the wrong frame.
+\end{enumerate}
+
+\smallskip
+\textit{Message references.} The ROS 2 definitions of
+\href{https://github.com/ros2/common_interfaces/blob/humble/sensor_msgs/msg/LaserScan.msg}{\texttt{LaserScan}},
+\href{https://github.com/ros2/common_interfaces/blob/humble/nav_msgs/msg/Odometry.msg}{\texttt{Odometry}},
+\href{https://github.com/ros2/common_interfaces/blob/humble/geometry_msgs/msg/PoseWithCovariance.msg}{\texttt{PoseWithCovariance}}, and
+\href{https://github.com/ros2/common_interfaces/blob/humble/geometry_msgs/msg/Twist.msg}{\texttt{Twist}}
+specify the fields used in this chapter.

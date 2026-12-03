@@ -1,0 +1,23 @@
+\begin{tikzpicture}[scale=.9]
+\fill[gray!42] (0,0) rectangle (6,5);
+% Cells whose interiors the first ray crosses, excluding its endpoint cell.
+\foreach \x/\y in {0/0,1/0,1/1,2/1,3/1,3/2,4/2,5/2}
+  \fill[white] (\x,\y) rectangle ++(1,1);
+% Second ray ends at (4,4).
+\foreach \x/\y in {0/0,0/1,1/1,1/2,2/2,2/3,3/3,3/4}
+  \fill[yellow!30] (\x,\y) rectangle ++(1,1);
+\fill[black] (5,3) rectangle ++(1,1);
+\fill[black] (4,4) rectangle ++(1,1);
+\draw[step=1,gray!80] (0,0) grid (6,5);
+% Physical positions are not quantized to cell centers; neither ray hits a corner.
+\draw[thick,sensorframe,->] (.3,.4)--(5.7,3.3);
+\draw[thick,robotframe,dashed,->] (.3,.4)--(4.3,4.8);
+\fill (.3,.4) circle (2pt) node[below right] {laser};
+\node[white] at (5.55,3.75) {$D_1$};
+\node[white] at (4.65,4.35) {$D_2$};
+\foreach \v in {0,...,5} \node[below] at (\v+.5,0) {$\v$};
+\foreach \u in {0,...,4} \node[left] at (0,\u+.5) {$\u$};
+\node at (6.4,-.25) {$v$};
+\node at (-.3,5.4) {$u$};
+\node[anchor=west,align=left] at (6.5,3) {Black: occupied\\White/yellow: free\\Gray: unknown};
+\end{tikzpicture}

@@ -1,0 +1,16 @@
+\begin{tikzpicture}[scale=1.15]
+\fill[sensorframe!12] (2,1) rectangle (3,2);
+\draw[step=1,gray] (0,0) grid (4,3);
+\draw[axis] (0,-.55)--(4.5,-.55) node[right] {$x_W,\ v$};
+\draw[axis] (-.7,0)--(-.7,3.5) node[above] {$y_W,\ u$};
+\foreach \v in {0,1,2,3} \node at (\v+.5,-.22) {$\v$};
+\foreach \u in {0,1,2} \node at (-.3,\u+.5) {$\u$};
+\fill (2.5,1.5) circle (1.6pt) node[right] {$F$};
+\fill (2.18,1.82) circle (1.6pt) node[above right] {$D$};
+\draw[<->] (2,-.85)--(3,-.85) node[midway,below] {$\rho$};
+\node[below] at (0,-.55) {$x_{\min}$};
+\node[below] at (4,-.55) {$x_{\max}$};
+\node[left] at (-.7,0) {$y_{\min}$};
+\node[left] at (-.7,3) {$y_{\max}$};
+\node[anchor=west,align=left] at (4.7,2.5) {Highlighted cell:\\$(u,v)=(1,2)$\\[4pt]Center $F$:\\$x_c=x_{\min}+2.5\rho$\\$y_c=y_{\min}+1.5\rho$};
+\end{tikzpicture}

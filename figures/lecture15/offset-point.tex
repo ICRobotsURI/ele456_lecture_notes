@@ -1,0 +1,28 @@
+\begin{tikzpicture}[>=Stealth,scale=1.4]
+\coordinate (A) at (2.4,1.8);
+\coordinate (B) at (3.629,2.66);
+\draw[axis] (0,0) -- (6.7,0) node[right] {$x_W$};
+\draw[axis] (0,0) -- (0,4.2) node[above] {$y_W$};
+\begin{scope}[shift={(A)},rotate=35]
+ \draw[fill=black!3,rounded corners] (-.6,-.65) rectangle (1.65,.65);
+ \draw[fill=black!70] (-.35,-.82) rectangle (.35,-.62);
+ \draw[fill=black!70] (-.35,.62) rectangle (.35,.82);
+ \draw[black!50] (0,-.7) -- (0,.7);
+ \draw[axis,robotframe] (0,0) -- (2.05,0) node[right] {$x_R$};
+ \draw[axis,robotframe] (0,0) -- (0,1.3) node[above] {$y_R$};
+ \draw[<->,violet,thick] (0,-1.02) -- node[below] {$b$} (1.5,-1.02);
+\end{scope}
+\draw[projection] (A) -- (2.4,0) node[below] {$x$};
+\draw[projection] (A) -- (0,1.8) node[left] {$y$};
+\draw[projection,violet] (B) -- (3.629,0) node[below] {$x_B$};
+\draw[projection,violet] (B) -- (0,2.66) node[left] {$y_B$};
+\draw[violet,thick] (A) -- node[below,font=\footnotesize] {$b\cos\theta$} (3.629,1.8)
+ -- node[right,font=\footnotesize] {$b\sin\theta$} (B);
+\draw[->] (3.2,1.8) arc[start angle=0,end angle=35,radius=.8];
+\node[font=\footnotesize] at (3.32,2.02) {$\theta$};
+\fill (A) circle (2pt) node[below left] {$A$};
+\fill[violet] (B) circle (2pt) node[above] {$B$};
+\draw[projection,robotframe] (5.9,0) node[below] {$x_d$} -- (5.9,3.55)
+ -- (0,3.55) node[left] {$y_d$};
+\fill[robotframe] (5.9,3.55) circle (2pt) node[above right] {$p_d$};
+\end{tikzpicture}

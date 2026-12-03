@@ -1,0 +1,13 @@
+\begin{tikzpicture}[>=Stealth]
+\draw[axis] (-.5,0) -- (11,0) node[right] {$x_B$};
+\foreach \x/\lab in {0/x_{B,2},4/x_{B,1},7/x_d,10/x_{B,3}} {
+ \draw (\x,-.12) -- (\x,.12);
+ \node[below] at (\x,-.15) {$\lab$};
+}
+\draw[->,very thick,sensorframe] (0,.5) -- (2.6,.5);
+\draw[->,very thick,sensorframe] (4,.5) -- (5.1,.5);
+\draw[->,very thick,robotframe] (10,.5) -- (8.9,.5);
+\node[sensorframe] at (3,1.05) {$e_x>0,\quad u_1>0$};
+\node[robotframe] at (9.25,1.05) {$e_x<0,\quad u_1<0$};
+\node[above] at (7,.1) {$u_1=0$};
+\end{tikzpicture}

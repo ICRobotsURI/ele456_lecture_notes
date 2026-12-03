@@ -1,0 +1,386 @@
+\chapter{Mapping with a known robot pose}
+\label{ch:mapping}
+A range scan describes nearby surfaces relative to a moving sensor. A map
+must store these observations in a common fixed frame so that measurements
+taken from different robot poses can be combined. The construction here
+assumes that a pose estimate is already available: it builds a map from
+odometry and laser data, without simultaneously solving for localization.
+
+The main steps are to convert each valid range to a Cartesian point,
+transform that point into the fixed frame, locate its grid cell, and use
+the measured ray to distinguish occupied and free space. Areas not observed
+remain unknown. The initial implementation develops the scan-processing
+interface; grid updates are the next stage.
+
+\section{From a range measurement to a fixed-frame point}
+\label{sec:l16-transform}
+Let the robot pose in a fixed frame $W$ be $(x_R^W,y_R^W,\theta_R^W)$.
+First suppose that the planar scan frame coincides with the robot frame $R$.
+For the range $r_i$ at bearing $\theta_i$, the detected point $D_i$ has
+coordinates
+\begin{equation}
+ D_i^R=\begin{bmatrix}r_i\cos\theta_i\\r_i\sin\theta_i\end{bmatrix},
+ \qquad
+ \theta_i=\theta_{\min}+i\,\Delta\theta.
+ \label{eq:l16-polar}
+\end{equation}
+Here $i$ is the original array index, including positions occupied by invalid
+readings. Discarding a reading must not shift the bearings assigned to the
+remaining measurements.
+
+Using the planar transformation from Chapter~\ref{chap:lecture03},
+\begin{equation}
+ D_i^W=R_R^W D_i^R+p_R^W,
+ \label{eq:l16-affine}
+\end{equation}
+or, in homogeneous coordinates, $\widetilde D_i^W=H_R^W\widetilde D_i^R$.
+Written componentwise,
+\begin{align}
+ x_i^W&=x_R^W+r_i\cos(\theta_R^W+\theta_i),\\
+ y_i^W&=y_R^W+r_i\sin(\theta_R^W+\theta_i).
+ \label{eq:l16-endpoint}
+\end{align}
+Rotating the scan changes the direction of the range vector; adding the robot
+position moves its origin to the correct place in the map.
+
+\begin{figure}[htbp]
+\centering\input{figures/lecture16/scan-transform}
+\caption{A laser endpoint expressed first in the robot frame and then in
+the fixed frame. The range bearing $\theta_i$ is relative to $x_R$, whereas
+the robot heading $\theta_R^W$ is relative to $x_W$.}
+\label{fig:l16-transform}
+\end{figure}
+
+For example, take $p_R^W=(1,2)\,\mathrm m$, $\theta_R^W=\pi/2$,
+$r_i=2\,\mathrm m$, and $\theta_i=-\pi/2$. The measured point is
+$D_i^R=(0,-2)\,\mathrm m$, so $D_i^W=(3,2)\,\mathrm m$.
+This example checks both the rotation and translation: adding the robot's
+position without rotating would incorrectly give $(1,0)$.
+
+\subsection{Sensor placement and the meaning of the fixed frame}
+If the laser has its own frame $L$, its fixed mounting transform must also
+be included:
+\[
+ \widetilde D_i^W=H_R^W H_L^R\widetilde D_i^L.
+\]
+The ray originates at the laser position, which need not be the axle center.
+The simpler formulas above assume coincident planar origins and axes.
+
+The odometry parent frame can serve as $W$ for this exercise. Such a frame
+is often initialized at the starting pose, but that is a system convention,
+not a guarantee of every odometry source. A fixed coordinate frame also
+does not make its pose estimates drift-free. Odometry errors move the
+estimated scan endpoints and can produce thick, duplicated, or distorted
+walls when observations are accumulated.
+
+\section{An occupancy grid as a matrix}
+\label{sec:l16-grid}
+Choose a rectangular region with bounds $x_{\min},x_{\max},y_{\min},y_{\max}$
+and a cell size $\rho>0$, in meters per cell. For extents that are exact
+multiples of $\rho$, the numbers of columns and rows are
+\begin{equation}
+ W=\frac{x_{\max}-x_{\min}}{\rho},\qquad
+ H=\frac{y_{\max}-y_{\min}}{\rho}.
+\end{equation}
+These dimensions must be integers. If the desired extents are not exact
+multiples, choose integer dimensions and adjust the outer bounds consistently;
+do not silently truncate away part of the requested region.
+The bounds define the stored map region, not a controller that prevents
+the robot from leaving it.
+
+Each cell stores one of three states. A simple image-style encoding is
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+State & Stored value & Display\\\midrule
+Occupied & 0 & Black\\
+Free & 255 & White\\
+Unknown & 100 & Gray\\\bottomrule
+\end{tabular}
+\end{center}
+Initialize every cell to unknown. Failure to detect an obstacle in an
+unobserved region is not evidence that the region is free. These numbers
+are labels, not probabilities: 100 does not mean certain occupancy here.
+They fit an unsigned 8-bit image array such as
+\texttt{numpy.full((H, W), 100, dtype=numpy.uint8)}.
+
+This internal image representation should not be copied blindly into a ROS
+\texttt{OccupancyGrid} message, whose data are signed 8-bit values and have
+a separately agreed occupancy convention. Serialization and visualization
+require an explicit mapping of meanings as well as an index order.
+
+\section{Cell centers and containing cells}
+\label{sec:l16-indices}
+Use $v$ for the column index and $u$ for the row index, storing the cell
+as \texttt{grid[u, v]}. To make the geometry explicit, let logical row
+$u=0$ start at $y_{\min}$, with $u$ increasing in the positive world $y$
+direction. Columns increase with world $x$.
+This convention is independent of how an image viewer places row zero.
+
+The center of cell $(u,v)$ is
+\begin{equation}
+ x_c^W=x_{\min}+(v+\tfrac12)\rho,\qquad
+ y_c^W=y_{\min}+(u+\tfrac12)\rho.
+ \label{eq:l16-centers}
+\end{equation}
+An arbitrary point does not have to be at a cell center. To find the cell
+containing $(x^W,y^W)$, use
+\begin{equation}
+ \boxed{v=\left\lfloor\frac{x^W-x_{\min}}{\rho}\right\rfloor,
+ \qquad u=\left\lfloor\frac{y^W-y_{\min}}{\rho}\right\rfloor.}
+ \label{eq:l16-world-map}
+\end{equation}
+Cell $(u,v)$ covers a half-open rectangle, including its lower edges but
+excluding its upper edges. The map similarly covers
+$[x_{\min},x_{\max})\times[y_{\min},y_{\max})$.
+Points on the maximum outer edges are outside this indexing convention.
+
+\begin{figure}[htbp]
+\centering\input{figures/lecture16/grid-indices}
+\caption{The map geometry uses rows increasing upward from $y_{\min}$.
+Point $D$ lies in the same cell as center $F$, but does not coincide with it.
+An image display with rows increasing downward uses the reversed row
+$u_{\rm image}=H-1-u$.}
+\label{fig:l16-indices}
+\end{figure}
+
+\subsection{Why there is no half-cell subtraction}
+Solving the center equation for a continuous column coordinate gives
+$(x^W-x_{\min})/\rho-1/2$. This expression equals the integer $v$ only
+at the cell center; flooring it assigns the left half of the cell to the
+previous column. Equation~\eqref{eq:l16-world-map} instead measures distance
+from the cell boundaries before flooring.
+
+For $x_{\min}=-1\,\mathrm m$ and $\rho=0.5\,\mathrm m$, column 2 covers
+$0\le x^W<0.5\,\mathrm m$ and has center $0.25\,\mathrm m$.
+The point $x^W=0.1\,\mathrm m$ belongs to column
+$\lfloor(0.1+1)/0.5\rfloor=2$. Subtracting $0.5$ before flooring would
+incorrectly return column 1.
+
+\subsection{Bounds and display orientation}
+The conversion should reject points outside the map before indexing.
+This is particularly important in Python, where a negative index can select
+a cell at the opposite end of an array rather than reporting an error.
+Also, \texttt{int} truncates toward zero; it is not the floor operation
+for negative numbers.
+\begin{lstlisting}[style=robotcode,language=Python]
+def world_to_map(x, y, xmin, ymin, resolution, width, height):
+    xmax = xmin + width*resolution
+    ymax = ymin + height*resolution
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    if not (xmin <= x < xmax and ymin <= y < ymax):
+        return None
+    v = math.floor((x - xmin) / resolution)
+    u = math.floor((y - ymin) / resolution)
+    if not (0 <= u < height and 0 <= v < width):
+        return None
+    return u, v
+\end{lstlisting}
+The function assumes positive resolution and positive integer dimensions.
+The final index check also catches floating-point rounding at the boundary.
+
+If an image viewer places row zero at the top, displaying the logical
+matrix without adjustment flips the map vertically. Either select a display
+with origin at the bottom or reverse the rows for display:
+\[
+ u_{\rm image}=H-1-u.
+\]
+Do not use downward-increasing image rows together with the upward-increasing
+center formula without this conversion. Keeping world-to-grid conversion in
+one function makes such convention changes easier to control.
+
+\section{A laser ray reveals free space too}
+\label{sec:l16-rays}
+A valid finite return locates a reflecting surface, but also provides
+evidence that the segment leading to it is unobstructed. In the ideal
+first-return model, update the grid along the ray as follows:
+\begin{enumerate}
+\item Transform the laser origin and the measured endpoint into $W$.
+\item Convert their coordinates to grid indices.
+\item Trace the grid cells along the segment.
+\item Mark traversed cells before the endpoint as free.
+\item Mark the endpoint cell as occupied, keeping it out of the free update.
+\end{enumerate}
+Cells behind the return remain unchanged: the beam does not observe through
+the surface. This binary update is a simplified sensor model; noisy and
+conflicting observations require a more deliberate evidence-update policy.
+
+\begin{figure}[htbp]
+\centering\input{figures/lecture16/ray-tracing}
+\caption{Two returns from the same laser position. White and pale yellow
+cells show free-space evidence from the two rays; black cells contain the
+returns. All cells whose interiors are crossed before a return are marked
+free; touching a cell corner alone does not clear that cell.
+Gray cells remain unknown. The endpoint cells are never cleared by
+their own rays.}
+\label{fig:l16-rays}
+\end{figure}
+
+A grid-line algorithm such as Bresenham's algorithm generates a discrete
+sequence between two cell indices using integer arithmetic. The usual
+raster-line version selects a thin digital line; a traversal that includes
+every geometrically intersected cell is a different, ``supercover'' variant.
+The chosen rule should be consistent with the intended map update. The
+principle here is to enumerate ray cells rather than scan the entire matrix.
+
+An infinite reading must not create an occupied cell at infinity or at the
+maximum range. If the sensor defines it as a valid no-return observation,
+the mapper may use a bounded ray to clear free space up to a trusted range,
+without an occupied endpoint. Invalid readings and unknown driver conventions
+should not be treated as evidence of free space. A ray extending outside
+the map also needs clipping to the stored region before traversal.
+
+\section{Beginning the mapping node}
+\label{sec:l16-code}
+The first implementation has two subscribers: odometry supplies a pose and
+the scan supplies ranges and their bearing metadata. At this stage the
+scan callback prints finite Cartesian endpoints in the scan frame. It does
+not yet transform them into $W$, allocate or update an occupancy matrix, or
+publish a map.
+
+The following cleaned-up version of \texttt{class\_mapping\_01.py} keeps that
+scope. It extracts yaw correctly using Equation~\eqref{eq:l15-yaw} and
+validates ranges using the limits in the message. A comparison such as
+\texttt{r < 100.0} can temporarily hide infinite readings, but is not a
+substitute for checking the sensor's actual usable range.
+
+\begin{lstlisting}[style=robotcode,language=Python]
+import math
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import LaserScan
+
+
+class Mapper(Node):
+    def __init__(self):
+        super().__init__('mapper')
+        self.x = self.y = self.theta = 0.0
+        self.have_pose = False
+        self.odom_subscription = self.create_subscription(
+            Odometry, 'odom', self.odom_callback,
+            qos_profile_sensor_data)
+        self.scan_subscription = self.create_subscription(
+            LaserScan, 'scan', self.scan_callback,
+            qos_profile_sensor_data)
+
+    def odom_callback(self, msg):
+        self.x = msg.pose.pose.position.x
+        self.y = msg.pose.pose.position.y
+        q = msg.pose.pose.orientation
+        self.theta = math.atan2(
+            2.0 * (q.w*q.z + q.x*q.y),
+            1.0 - 2.0 * (q.y*q.y + q.z*q.z))
+        self.have_pose = True
+
+    def scan_callback(self, msg):
+        for i, r in enumerate(msg.ranges):
+            if not math.isfinite(r):
+                continue
+            if not (msg.range_min <= r <= msg.range_max):
+                continue
+            angle = msg.angle_min + i*msg.angle_increment
+            x_scan = r*math.cos(angle)
+            y_scan = r*math.sin(angle)
+            print(i, x_scan, y_scan)
+\end{lstlisting}
+
+Using \texttt{enumerate} preserves the index even when a reading is skipped.
+For a scan starting at $-\pi$, the first ray points backward relative to
+the scan-frame $x$ axis, not forward. It is the bearing metadata, not the
+array position alone, that determines the direction.
+
+\begin{minipage}{\linewidth}
+The module can use the same startup pattern as the controller:
+\begin{lstlisting}[style=robotcode,language=Python]
+def main(args=None):
+    rclpy.init(args=args)
+    mapper = Mapper()
+    try:
+        rclpy.spin(mapper)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        mapper.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
+\end{lstlisting}
+\end{minipage}
+An example entry in the package's existing console-script list is
+\begin{lstlisting}[style=robotcode,language=Python]
+'mapping = my_package.class_mapping_01:main',
+\end{lstlisting}
+
+\subsection{Connecting this stage to the map}
+Once local endpoints are verified, Equation~\eqref{eq:l16-affine} supplies
+the next calculation. For coincident scan and robot frames, it is
+\begin{lstlisting}[style=robotcode,language=Python]
+c, s = math.cos(self.theta), math.sin(self.theta)
+x_world = self.x + c*x_scan - s*y_scan
+y_world = self.y + s*x_scan + c*y_scan
+\end{lstlisting}
+This snippet belongs inside the valid-range branch of the scan callback;
+before using it, require a received pose, for example by returning at the
+start of the callback when \texttt{have\_pose} is false. Then use the
+world-to-grid function and a ray traversal to update the matrix.
+
+The pose and scan must describe compatible times, not merely compatible
+frames. Using the latest pose is a simple approximation when motion and
+delays are small. The scan header timestamps its first ray, and
+\texttt{time\_increment} describes the separation of ray acquisition times.
+Motion during acquisition can distort the mapped scan. Synchronization,
+pose interpolation, and scan-motion compensation go beyond this initial
+implementation, but explain why correct coordinate formulas alone do not
+guarantee a sharp map.
+
+\clearpage
+\section{Additional exercises}
+\begin{enumerate}
+\item \textbf{Map a return.} A robot has pose $(2,-1,\pi/2)$ in $W$.
+Its aligned laser reports $r=3\,\mathrm m$ at bearing $-\pi/2$.
+Compute the endpoint in the robot and fixed frames. What would go wrong
+if the rotation were omitted?
+\item \textbf{Map dimensions.} Let $x_{\min}=-2$, $x_{\max}=4$,
+$y_{\min}=-1$, $y_{\max}=3$, all in meters, and $\rho=0.1\,\mathrm m$.
+Find $W,H$, the number of cells, and the initial value of each cell under
+the image encoding used here. Explain the difference between free and unknown.
+\item \textbf{Index and center.} In the preceding map, find $(u,v)$ for
+$(x,y)=(0.24,1.36)\,\mathrm m$ and compute that cell's center. Explain
+why the recovered center need not equal the original point. Find the
+corresponding downward-increasing image row.
+\item \textbf{Boundary tests.} With $x_{\min}=y_{\min}=0$,
+$\rho=0.5\,\mathrm m$, and $W=H=4$, classify the points
+$(0,0)$, $(0.5,0.5)$, $(-0.01,1)$, and $(2,1)$.
+Which are outside? Why is clamping an outside endpoint into the nearest
+border cell an incorrect way to insert an obstacle?
+\item \textbf{Skipped measurements.} A scan has bearings starting at
+$-\pi/2$ with increments $\pi/4$ and ranges
+$[1,+\infty,2,\mathrm{NaN},1]$ meters. Assume every finite value is within
+the allowed range. List the accepted indices, bearings, and Cartesian
+endpoints. Explain the error caused by incrementing a counter only when
+a reading is accepted.
+\item \textbf{Free-space evidence.} On a grid, a measured ray runs from
+the center of cell $(u,v)=(0,0)$ to the center of $(3,5)$.
+Draw a discrete ray, mark free and occupied cells, and identify cells that
+remain unknown. State the line-traversal convention you use. How would
+the update differ for a valid no-return observation?
+\item \textbf{Interpret a distorted map.} The same wall appears twice
+after the robot drives around a loop. Give possible explanations involving
+pose error, sensor mounting, and measurement timing. Would changing the
+cell color encoding fix any of them?
+\end{enumerate}
+
+\smallskip
+\textit{Interface references.} The ROS 2
+\href{https://github.com/ros2/common_interfaces/blob/humble/sensor_msgs/msg/LaserScan.msg}{\texttt{LaserScan}}
+and
+\href{https://github.com/ros2/common_interfaces/blob/humble/nav_msgs/msg/OccupancyGrid.msg}{\texttt{OccupancyGrid}}
+definitions specify the message fields. The
+\href{https://github.com/ros2/rclpy/blob/humble/rclpy/rclpy/qos.py}{\texttt{rclpy} QoS profiles}
+define the sensor-data subscription policy used by both implementation examples.

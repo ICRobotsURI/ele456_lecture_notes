@@ -85,6 +85,17 @@ Dijkstra example and its modified-goal counterexample, a brief introduction
 to A*, and exact cell decomposition using a sweep line. Seven vector figures
 and fourteen exercises accompany the chapter.
 
+Chapter 14 introduces Python and ROS 2 nodes and topics from lecture 18.
+Chapter 15, "Mobile robot position control," combines lectures 19 and 20:
+feedback linearization, the offset control point, odometry subscription,
+quaternion-to-yaw conversion, a complete controller, velocity limits, and
+the axle-center variant. Chapter 16, "Mapping with a known robot pose,"
+begins with lecture 21: scan transformations, occupancy grids, cell indices,
+free-space evidence along rays, and the first scan-processing implementation.
+The mapping code stops before grid allocation and updates, leaving room for
+the following implementation lecture. Three new vector figures and seven
+exercises support the chapter.
+
 For correspondence with the classes, lecture 10 covers Sections 10.1--10.6;
 lecture 11 covers Sections 10.7--10.10; lecture 12 covers Sections
 10.11--10.13. Section 10.14 groups the exercises into arm kinematics,
@@ -134,6 +145,15 @@ On Overleaf, upload the project and select `main.tex` as the main document.
 - `chapters/lecture14.tex`: Python essentials, ROS 2 nodes/topics, publisher,
   subscriber, and package execution from lecture 18.
 - `figures/lecture14/`: modular robot architecture and publisher/subscriber flow.
+- `chapters/lecture15.tex`: mobile robot position control, feedback linearization,
+  and the preliminary velocity-command test from lecture 19 (two class sessions).
+- `chapters/lecture15-implementation.tex`: odometry feedback, quaternion-to-yaw
+  conversion, controller implementation, saturation, and the axle-center variant
+  from lecture 20 (two class sessions).
+- `figures/lecture15/`: offset control point, proportional feedback, and control loop.
+- `chapters/lecture16.tex`: mapping with a known pose, occupancy grids, cell
+  indexing, ray updates, and the initial scan-processing node from lecture 21.
+- `figures/lecture16/`: scan transformation, grid coordinates, and free-space rays.
 - `appendices/rotation-conversions.tex`: conversion reference adapted from the supplied handout.
 - `figures/lecture02/`: vector diagrams drawn in TikZ and included by the chapter.
 - `figures/lecture03/`: diagrams for affine and homogeneous transformations.
@@ -158,7 +178,7 @@ On Overleaf, upload the project and select `main.tex` as the main document.
 
 ## Add a lecture
 
-1. Put the next board material and transcript in `lectures/19/`, then `20/`, etc.
+1. Put the next board material, transcript, and code in `lectures/22/`, then `23/`, etc.
 2. Assign each topic to the appropriate chapter, extending an existing chapter
    when a class continues that topic. Record the source mapping in `editorial-notes.md`.
 3. Extend the appropriate chapter when a topic continues. For new
